@@ -1,0 +1,1173 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+local HttpService = game:GetService("HttpService")
+local player = Players.LocalPlayer
+-- character refs
+local character = player.Character or player.CharacterAdded:Wait()
+local humanoid = character:WaitForChild("Humanoid")
+local rootPart = character:WaitForChild("HumanoidRootPart")
+local function refreshChar()
+    character = player.Character or player.CharacterAdded:Wait()
+    humanoid = character:WaitForChild("Humanoid")
+    rootPart = character:WaitForChild("HumanoidRootPart")
+end
+local CONFIG_FILE = "DuelsStyleHub_Config.json"
+local function canSave()
+    return (writefile and readfile and isfile)
+end
+local DEFAULT_WALKSPEED = 16
+local DEFAULT_JUMPPOWER = 50
+local DEFAULT_GRAVITY = Workspace.Gravity
+local Config = {
+    SpeedBoost = false,
+    BoostSpeed = 27,
+    SpeedWhileSteal = false,
+    SpeedWhileStealValue = 27,
+    SpinBot = false,
+    SpinSpeed = 50,
+    GravityControl = false,
+    Gravity = Workspace.Gravity,
+    HopPower = DEFAULT_JUMPPOWER,
+    Unwalk = false,
+    Optimizer = false,
+    AntiRagdoll = true,
+    AntiKnockback = true,
+    Protect = false,
+    AutoGrab = false,
+    InfiniteJump = false,
+    Keybinds = {
+        SpeedBoost = "V",
+        SpeedWhileSteal = "X",
+        SpinBot = "N",
+        GravityControl = "G",
+        Unwalk = "B",
+        Optimizer = "Z",
+        Protect = "P",
+        AutoGrab = "T",
+        InfiniteJump = "I",
+    }
+}
+local function LoadConfig()
+    if not canSave() then
+        warn("[CONFIG] No file functions. Save Config won't persist.")
+        return
+    end
+    if not isfile(CONFIG_FILE) then return end
+    local ok, decoded = pcall(function()
+        return HttpService:JSONDecode(readfile(CONFIG_FILE))
+    end)
+    if ok and type(decoded) == "table" then
+        for k, v in pairs(decoded) do
+            Config[k] = v
+        end
+        if type(Config.Keybinds) ~= "table" then
+            Config.Keybinds = {
+                SpeedBoost = "Z",
+                SpinBot = "X",
+                GravityControl = "G",
+                StepSpeed = "V",
+                Unwalk = "B",
+                Optimizer = "N",
+                Protect = "P",
+                AutoGrab = "T",
+                InfiniteJump = "I",
+            }
+        end
+        if type(Config.HopPower) ~= "number" then
+            Config.HopPower = DEFAULT_JUMPPOWER
+        end
+        if type(Config.AutoGrab) ~= "boolean" then
+            Config.AutoGrab = false
+        end
+        if type(Config.InfiniteJump) ~= "boolean" then
+            Config.InfiniteJump = false
+        end
+        warn("[CONFIG] Loaded.")
+    end
+end
+local function SaveConfig()
+    if not canSave() then
+        warn("[CONFIG] Executor doesn't support writefile/readfile.")
+        return
+    end
+    local ok, encoded = pcall(function()
+        return HttpService:JSONEncode(Config)
+    end)
+    if ok then
+        writefile(CONFIG_FILE, encoded)
+        warn("[CONFIG] Saved.")
+    end
+end
+LoadConfig()
+local speedEnabled = Config.SpeedBoost
+local currentSpeed = Config.BoostSpeed
+local speedWhileStealEnabled = Config.SpeedWhileSteal
+local speedWhileStealValue = Config.SpeedWhileStealValue
+local spinEnabled = Config.SpinBot
+local spinSpeed = Config.SpinSpeed
+local antiEnabled = Config.AntiRagdoll
+local antiConn = nil
+local noKnockbackEnabled = Config.AntiKnockback
+local noKbConn = nil
+local lastSafeVelocity = Vector3.new(0, 0, 0)
+local VELOCITY_THRESHOLD = 70
+local UPDATE_INTERVAL = 0.016
+local animationsEnabled = true
+local unwalkEnabled = Config.Unwalk
+local speedConn = nil
+local spinConn = nil
+local optimizerCache = {}
+local gravityEnabled = Config.GravityControl
+local gravityValue = Config.Gravity
+local hopPowerValue = Config.HopPower or DEFAULT_JUMPPOWER
+local hopCooldown = 0.18
+local lastHopTime = 0
+local jumpConn = nil
+local protectEnabled = Config.Protect
+local protectTarget = nil
+local originalWalkSpeed = nil
+local alignPos = nil
+local alignOri = nil
+local targetAtt = nil
+local followAtt = nil
+local PROTECT_DISTANCE = 0
+local PROTECT_MAX_DISTANCE = 70
+local ALIGN_RESPONSIVENESS = 25
+local MAX_VELOCITY = 55
+local carryingBrainrot = false
+local autoGrabEnabled = Config.AutoGrab or false
+_G.InstaPickup = autoGrabEnabled
+local fovEnabled = false
+local currentFOV = 70
+local defaultFOV = 70
+local camera = game:GetService("Workspace").CurrentCamera
+local function setFOV(state)
+    fovEnabled = state
+    if state then
+        camera.FieldOfView = currentFOV
+    else
+        camera.FieldOfView = defaultFOV
+    end
+end
+local infJumpEnabled = Config.InfiniteJump
+local infJumpConn = nil
+local infFallConn = nil
+local jumpForce = 50
+local clampFallSpeed = 80
+local function getCharacter()
+    local char = player.Character
+    if not char then return nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildWhichIsA("Humanoid")
+    if not hrp or not hum then return nil end
+    return char, hrp, hum
+end
+local function getMoveDirection()
+    local _, hrp, hum = getCharacter()
+    if not hum or not hrp then return Vector3.zero end
+    local move = hum.MoveDirection
+    if move.Magnitude > 0.01 then
+        return move.Unit
+    end
+    return hrp.CFrame.LookVector.Unit
+end
+local function isCarryingBrainrot()
+    local char = player.Character
+    if not char then return false end
+    local folders = {"Carry","Carried","Carrying","Held","Holding","Item","Grabbed","Loot","Brainrot"}
+    for _, fname in ipairs(folders) do
+        local f = char:FindFirstChild(fname)
+        if f and #f:GetChildren() > 0 then return true end
+    end
+    for _, v in ipairs(char:GetDescendants()) do
+        local n = (v.Name or ""):lower()
+        if n:find("brainrot") or (n:find("brain") and n:find("rot")) or n:find("brain") or n:find("rot") then
+            if v:IsA("Model") or v:IsA("BasePart") then return true end
+        end
+    end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if hrp then
+        for _, c in ipairs(hrp:GetChildren()) do
+            if c:IsA("WeldConstraint") or c:IsA("Motor6D") then
+                local p0, p1 = c.Part0, c.Part1
+                if p0 and p1 then
+                    local combo = ((p0.Name or "") .. " " .. (p1.Name or "")):lower()
+                    if combo:find("brain") or combo:find("rot") or combo:find("brainrot") then return true end
+                end
+            end
+        end
+    end
+    return false
+end
+task.spawn(function()
+    while task.wait(0.15) do carryingBrainrot = isCarryingBrainrot() end
+end)
+local function cacheObj(obj, prop, value)
+    optimizerCache[obj] = optimizerCache[obj] or {}
+    if optimizerCache[obj][prop] == nil then optimizerCache[obj][prop] = value end
+end
+local function setOptimizer(state)
+    Config.Optimizer = state
+    if state then
+        for _, v in ipairs(Lighting:GetChildren()) do
+            if v:IsA("PostEffect") then cacheObj(v, "Enabled", v.Enabled) v.Enabled = false end
+        end
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj:IsA("Decal") or obj:IsA("Texture") then cacheObj(obj, "Transparency", obj.Transparency) obj.Transparency = 1
+            elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") then cacheObj(obj, "Enabled", obj.Enabled) obj.Enabled = false
+            elseif obj:IsA("BasePart") then cacheObj(obj, "Material", obj.Material) obj.Material = Enum.Material.Plastic end
+        end
+    else
+        for obj, props in pairs(optimizerCache) do
+            if obj and obj.Parent then
+                for prop, old in pairs(props) do pcall(function() obj[prop] = old end) end
+            end
+        end
+        optimizerCache = {}
+    end
+end
+local function setupAntiRagdoll()
+    if antiConn then antiConn:Disconnect() antiConn = nil end
+    if not antiEnabled then return end
+    local _, _, hum = getCharacter()
+    if not hum then return end
+    antiConn = hum.StateChanged:Connect(function(_, new)
+        if not antiEnabled then return end
+        if new == Enum.HumanoidStateType.Ragdoll or new == Enum.HumanoidStateType.FallingDown or new == Enum.HumanoidStateType.Physics then
+            task.defer(function()
+                if hum and hum.Parent and hum.Health > 0 then
+                    pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+                end
+            end)
+        end
+    end)
+end
+local function setupNoKnockback()
+    local char, hrp, hum = getCharacter()
+    if not char or not hrp or not hum then return end
+    if noKbConn then
+        noKbConn:Disconnect()
+        noKbConn = nil
+    end
+    lastSafeVelocity = hrp.Velocity
+    local lastCheck = tick()
+    local lastPosition = hrp.Position
+    noKbConn = RunService.Heartbeat:Connect(function()
+        if not noKnockbackEnabled then return end
+        local now = tick()
+        if now - lastCheck < UPDATE_INTERVAL then return end
+        lastCheck = now
+        local currentVel = hrp.Velocity
+        local currentPos = hrp.Position
+        local positionChange = (currentPos - lastPosition).Magnitude
+        lastPosition = currentPos
+        local horizontalSpeed = Vector3.new(currentVel.X, 0, currentVel.Z).Magnitude
+        local lastHorizontalSpeed = Vector3.new(lastSafeVelocity.X, 0, lastSafeVelocity.Z).Magnitude
+        local isKnockback = false
+        if horizontalSpeed > VELOCITY_THRESHOLD and horizontalSpeed > lastHorizontalSpeed * 4 then
+            isKnockback = true
+        end
+        if math.abs(currentVel.Y) > 150 then
+            isKnockback = true
+        end
+        if hum:GetState() == Enum.HumanoidStateType.Ragdoll or
+           hum:GetState() == Enum.HumanoidStateType.FallingDown then
+            isKnockback = true
+        end
+        if positionChange > 10 and horizontalSpeed > 50 then
+            isKnockback = true
+        end
+        if isKnockback then
+            if hum:GetState() == Enum.HumanoidStateType.Ragdoll or
+               hum:GetState() == Enum.HumanoidStateType.FallingDown then
+                hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+                task.wait(0.1)
+            end
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    part.Velocity = Vector3.new(0, 0, 0)
+                    part.RotVelocity = Vector3.new(0, 0, 0)
+                    for _, force in ipairs(part:GetChildren()) do
+                        if force:IsA("BodyVelocity") or force:IsA("BodyForce") or
+                           force:IsA("BodyAngularVelocity") or force:IsA("BodyGyro") then
+                            force:Destroy()
+                        end
+                    end
+                end
+            end
+            hum.PlatformStand = false
+            hum.AutoRotate = true
+            lastSafeVelocity = Vector3.new(0, 0, 0)
+        else
+            local stable = hum:GetState() ~= Enum.HumanoidStateType.Freefall and
+                           hum:GetState() ~= Enum.HumanoidStateType.FallingDown and
+                           hum:GetState() ~= Enum.HumanoidStateType.Ragdoll
+            if stable and horizontalSpeed < VELOCITY_THRESHOLD then
+                lastSafeVelocity = currentVel
+            end
+        end
+    end)
+end
+local SPEED_SMOOTH_FACTOR   = 0.22
+local MAX_SAFE_EXTRA_SPEED  = 65
+local USE_WALKSPEED_FALLBACK = false
+local speedConnection = nil
+local function updateSpeed(dt)
+    local char, hrp, hum = getCharacter()
+    if not char or not hrp or not hum or hum.Health <= 0 then return end
+    if not (speedEnabled or speedWhileStealEnabled) then
+        hum.WalkSpeed = DEFAULT_WALKSPEED
+        return
+    end
+    local targetSpeed
+    if speedWhileStealEnabled then
+        targetSpeed = speedWhileStealValue
+    elseif speedEnabled then
+        targetSpeed = currentSpeed
+    else
+        targetSpeed = DEFAULT_WALKSPEED
+    end
+    targetSpeed = math.clamp(targetSpeed, 16, MAX_SAFE_EXTRA_SPEED)
+    if USE_WALKSPEED_FALLBACK then
+        hum.WalkSpeed = targetSpeed
+        return
+    end
+    local move = hum.MoveDirection
+    if move.Magnitude < 0.02 then
+        hum.WalkSpeed = DEFAULT_WALKSPEED
+        return
+    end
+    local wishDir = move.Unit
+    local vel = hrp.AssemblyLinearVelocity
+    local horizVel = Vector3.new(vel.X, 0, vel.Z)
+    local targetHoriz = wishDir * targetSpeed
+    local newHoriz = horizVel:Lerp(targetHoriz, SPEED_SMOOTH_FACTOR)
+    hrp.AssemblyLinearVelocity = Vector3.new(newHoriz.X, vel.Y, newHoriz.Z)
+end
+local function manageSpeedConn()
+    if speedConnection then
+        speedConnection:Disconnect()
+        speedConnection = nil
+    end
+    local needConn = speedEnabled or speedWhileStealEnabled
+    if needConn then
+        speedConnection = RunService.Heartbeat:Connect(updateSpeed)
+    end
+    local _,_,hum = getCharacter()
+    if hum then hum.WalkSpeed = DEFAULT_WALKSPEED end
+end
+local function setSpeed(state)
+    speedEnabled = state
+    Config.SpeedBoost = state
+    manageSpeedConn()
+end
+local function setSpeedWhileSteal(state)
+    speedWhileStealEnabled = state
+    Config.SpeedWhileSteal = state
+    manageSpeedConn()
+end
+local SAFE_MAX_SPIN = 200
+local spinAV = nil
+local spinAttachment = nil
+local function cleanupSpin()
+    if spinAV then spinAV:Destroy() spinAV = nil end
+    if spinAttachment then
+        if spinAttachment.Name == "SpaceHubSpinAttachment" then spinAttachment:Destroy() end
+        spinAttachment = nil
+    end
+end
+local function setSpin(state)
+    spinEnabled = state
+    Config.SpinBot = state
+    if spinConn then spinConn:Disconnect() spinConn = nil end
+    if not state then cleanupSpin() return end
+    spinConn = RunService.Heartbeat:Connect(function()
+        if not spinEnabled then return end
+        local _, hrp, hum = getCharacter()
+        if not hrp or not hum or hum.Health <= 0 then return end
+        if not spinAttachment or not spinAttachment.Parent then
+            spinAttachment = hrp:FindFirstChild("SpaceHubSpinAttachment")
+            if not spinAttachment then
+                spinAttachment = Instance.new("Attachment")
+                spinAttachment.Name = "SpaceHubSpinAttachment"
+                spinAttachment.Parent = hrp
+            end
+        end
+        if not spinAV or not spinAV.Parent then
+            spinAV = Instance.new("AngularVelocity")
+            spinAV.Name = "SpaceHubSpinAV"
+            spinAV.Attachment0 = spinAttachment
+            spinAV.MaxTorque = math.huge
+            spinAV.RelativeTo = Enum.ActuatorRelativeTo.Attachment0
+            spinAV.Parent = hrp
+        end
+        local s = math.clamp(spinSpeed, 0, SAFE_MAX_SPIN)
+        local radiansPerSecond = (s / 60) * (2 * math.pi) * 12
+        spinAV.AngularVelocity = Vector3.new(0, radiansPerSecond, 0)
+    end)
+end
+local function tryHop()
+    if tick() - lastHopTime < hopCooldown then return end
+    lastHopTime = tick()
+    local _, hrp, hum = getCharacter()
+    if not hrp or not hum then return end
+    if hum:GetState() ~= Enum.HumanoidStateType.Jumping then return end
+    local vel = hrp.AssemblyLinearVelocity
+    if vel.Y < -10 then return end
+    local baseJumpVelocity = 50
+    local extraBoost = hopPowerValue * 0.4
+    local targetYVel = baseJumpVelocity + extraBoost
+    targetYVel = math.clamp(targetYVel, 40, 140)
+    hrp.AssemblyLinearVelocity = Vector3.new(vel.X, targetYVel, vel.Z)
+end
+local function setupHopConnection()
+    if jumpConn then jumpConn:Disconnect() end
+    jumpConn = humanoid.StateChanged:Connect(function(old, new)
+        if new == Enum.HumanoidStateType.Jumping then task.defer(tryHop) end
+    end)
+end
+local function applyGravity()
+    local _, _, hum = getCharacter()
+    if gravityEnabled then
+        Workspace.Gravity = gravityValue
+        if hum then hum.JumpPower = hopPowerValue end
+        setupHopConnection()
+    else
+        Workspace.Gravity = DEFAULT_GRAVITY
+        if hum then hum.JumpPower = DEFAULT_JUMPPOWER end
+        if jumpConn then jumpConn:Disconnect() jumpConn = nil end
+    end
+end
+local function updateAnimations(enabled)
+    local char = player.Character
+    if not char then return end
+    local hum = char:FindFirstChildWhichIsA("Humanoid")
+    if not hum then return end
+    local animateScript = char:FindFirstChild("Animate")
+    if animateScript then animateScript.Disabled = not enabled end
+    local animator = hum:FindFirstChildWhichIsA("Animator")
+    if animator then
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do pcall(function() track:Stop(0) end) end
+    end
+    pcall(function() hum.AutoRotate = true end)
+end
+local function setUnwalk(state)
+    unwalkEnabled = state
+    Config.Unwalk = state
+    animationsEnabled = not state
+    updateAnimations(animationsEnabled)
+end
+local function cleanupProtectConstraints()
+    if alignPos then alignPos.Enabled = false alignPos:Destroy() alignPos = nil end
+    if alignOri then alignOri.Enabled = false alignOri:Destroy() alignOri = nil end
+    if targetAtt then targetAtt:Destroy() targetAtt = nil end
+    if followAtt then followAtt:Destroy() followAtt = nil end
+end
+local function equipFirstTool()
+    local backpack = player:FindFirstChild("Backpack")
+    if not backpack then return end
+    local firstTool = backpack:FindFirstChildWhichIsA("Tool")
+    if firstTool then
+        local char = player.Character
+        if char then
+            local hum = char:FindFirstChildWhichIsA("Humanoid")
+            if hum then hum:EquipTool(firstTool) end
+        end
+    end
+end
+local function setProtect(state)
+    protectEnabled = state
+    Config.Protect = state
+    local char, hrp, hum = getCharacter()
+    if not char or not hrp or not hum then return end
+    if state then
+        originalWalkSpeed = hum.WalkSpeed
+        hum.WalkSpeed = 0
+        hum.AutoRotate = false
+        equipFirstTool()
+        targetAtt = Instance.new("Attachment") targetAtt.Parent = hrp
+        followAtt = Instance.new("Attachment") followAtt.Parent = workspace.Terrain
+        alignPos = Instance.new("AlignPosition")
+        alignPos.Attachment0 = targetAtt
+        alignPos.Attachment1 = followAtt
+        alignPos.MaxForce = 300000
+        alignPos.Responsiveness = ALIGN_RESPONSIVENESS
+        alignPos.MaxVelocity = MAX_VELOCITY
+        alignPos.Parent = hrp
+        alignPos.Enabled = true
+        alignOri = Instance.new("AlignOrientation")
+        alignOri.Attachment0 = targetAtt
+        alignOri.Attachment1 = followAtt
+        alignOri.MaxTorque = 50000
+        alignOri.Responsiveness = 30
+        alignOri.Parent = hrp
+        alignOri.Enabled = true
+        protectTarget = nil
+    else
+        if originalWalkSpeed then hum.WalkSpeed = originalWalkSpeed end
+        hum.AutoRotate = true
+        cleanupProtectConstraints()
+        protectTarget = nil
+    end
+end
+RunService.Heartbeat:Connect(function()
+    if not protectEnabled then return end
+    local char, hrp, hum = getCharacter()
+    if not char or not hrp or not hum or hum.Health <= 0 or not followAtt then return end
+    if not protectTarget or not protectTarget.Character or not protectTarget.Character.Parent then
+        protectTarget = nil
+        local best, bestDist = nil, math.huge
+        for _, p in Players:GetPlayers() do
+            if p == player or not p.Character then continue end
+            local tRoot = p.Character:FindFirstChild("HumanoidRootPart")
+            if not tRoot then continue end
+            local dist = (hrp.Position - tRoot.Position).Magnitude
+            if dist < bestDist and dist <= PROTECT_MAX_DISTANCE then
+                bestDist = dist
+                best = p
+            end
+        end
+        protectTarget = best
+    end
+    if not protectTarget then return end
+    local targetRoot = protectTarget.Character:FindFirstChild("HumanoidRootPart")
+    if not targetRoot then return end
+    local targetPos = targetRoot.Position
+    followAtt.WorldPosition = targetPos
+    followAtt.WorldCFrame = CFrame.new(targetPos, targetPos + targetRoot.CFrame.LookVector * 10)
+    local tool = char:FindFirstChildWhichIsA("Tool")
+    if tool then pcall(tool.Activate, tool) end
+end)
+local function setAutoGrab(state)
+    autoGrabEnabled = state
+    Config.AutoGrab = state
+    _G.InstaPickup = state
+end
+_G.InstaPickup = Config.AutoGrab or false
+_G.IsGrabbing = false
+local function getHRP()
+    local char = player.Character or player.CharacterAdded:Wait()
+    return char:WaitForChild("HumanoidRootPart", 5)
+end
+local HRP = getHRP()
+local Humanoid = player.Character and player.Character:WaitForChild("Humanoid") or nil
+player.CharacterAdded:Connect(function(newChar)
+    HRP = newChar:WaitForChild("HumanoidRootPart", 5)
+    Humanoid = newChar:WaitForChild("Humanoid")
+end)
+local function getPromptPosition(prompt)
+    local parent = prompt.Parent
+    if parent:IsA("BasePart") then return parent.Position end
+    if parent:IsA("Model") then
+        local primary = parent.PrimaryPart or parent:FindFirstChildWhichIsA("BasePart")
+        return primary and primary.Position or nil
+    end
+    if parent:IsA("Attachment") then return parent.WorldPosition end
+    local part = parent:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position or nil
+end
+local promptCache = {}
+local lastCacheUpdate = 0
+task.spawn(function()
+    RunService.Heartbeat:Connect(function()
+        if not _G.InstaPickup then return end
+        if _G.IsGrabbing then return end
+        if Humanoid and Humanoid.WalkSpeed <= 25 then return end
+        local now = tick()
+        if now - lastCacheUpdate < 0.05 then return end
+        promptCache = {}
+        local plotsFolder = workspace:FindFirstChild("Plots")
+        if not plotsFolder then return end
+        for _, plot in pairs(plotsFolder:GetChildren()) do
+            for _, descendant in pairs(plot:GetDescendants()) do
+                if descendant:IsA("ProximityPrompt")
+                    and descendant.Enabled
+                    and descendant.ActionText == "Steal" then
+                    local pos = getPromptPosition(descendant)
+                    if pos then
+                        table.insert(promptCache, {
+                            Prompt = descendant,
+                            Position = pos,
+                            MaxDistance = descendant.MaxActivationDistance
+                        })
+                    end
+                end
+            end
+        end
+        lastCacheUpdate = now
+        local nearest = nil
+        local minDist = math.huge
+        local currentPos = HRP.Position
+        for _, cached in ipairs(promptCache) do
+            if cached.Prompt
+                and cached.Prompt:IsDescendantOf(workspace)
+                and cached.Prompt.Enabled then
+                local distance = (currentPos - cached.Position).Magnitude
+                if distance <= cached.MaxDistance and distance < minDist then
+                    minDist = distance
+                    nearest = cached.Prompt
+                end
+            end
+        end
+        if nearest and minDist <= nearest.MaxActivationDistance then
+            if not nearest or not nearest:IsDescendantOf(workspace) then return end
+            _G.IsGrabbing = true
+            pcall(function()
+                fireproximityprompt(nearest, 1000, math.huge)
+            end)
+            task.spawn(function()
+                pcall(function()
+                    nearest:InputHoldBegin()
+                    task.wait(0.03)
+                    nearest:InputHoldEnd()
+                end)
+                task.wait(1.4)
+                _G.IsGrabbing = false
+            end)
+        end
+    end)
+end)
+local function setupInfJump()
+    if infJumpConn then infJumpConn:Disconnect() infJumpConn = nil end
+    if infFallConn then infFallConn:Disconnect() infFallConn = nil end
+    if not infJumpEnabled then return end
+    infFallConn = RunService.Heartbeat:Connect(function()
+        if not infJumpEnabled then return end
+        local char = player.Character
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp.Velocity.Y < -clampFallSpeed then
+            hrp.Velocity = Vector3.new(hrp.Velocity.X, -clampFallSpeed, hrp.Velocity.Z)
+        end
+    end)
+    infJumpConn = UIS.JumpRequest:Connect(function()
+        if not infJumpEnabled then return end
+        local char = player.Character
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            hrp.Velocity = Vector3.new(hrp.Velocity.X, jumpForce, hrp.Velocity.Z)
+        end
+    end)
+end
+local function setInfJump(state)
+    infJumpEnabled = state
+    Config.InfiniteJump = state
+    setupInfJump()
+end
+local function normalizeKeyName(keyName)
+    if not keyName or keyName == "" then return nil end
+    return tostring(keyName):upper()
+end
+local function isTypingInTextBox()
+    return UIS:GetFocusedTextBox() ~= nil
+end
+local function toggleFeatureById(id)
+    if id == "SpeedBoost" then setSpeed(not speedEnabled)
+    elseif id == "SpeedWhileSteal" then setSpeedWhileSteal(not speedWhileStealEnabled)
+    elseif id == "SpinBot" then setSpin(not spinEnabled)
+    elseif id == "GravityControl" then gravityEnabled = not gravityEnabled Config.GravityControl = gravityEnabled applyGravity()
+    elseif id == "Unwalk" then setUnwalk(not unwalkEnabled)
+    elseif id == "Optimizer" then setOptimizer(not Config.Optimizer)
+    elseif id == "Protect" then setProtect(not protectEnabled)
+    elseif id == "AutoGrab" then setAutoGrab(not autoGrabEnabled)
+    elseif id == "InfiniteJump" then setInfJump(not infJumpEnabled)
+    end
+end
+player.CharacterAdded:Connect(function()
+    task.wait(0.5)
+    refreshChar()
+    pcall(function()
+        humanoid.WalkSpeed = DEFAULT_WALKSPEED
+        humanoid.JumpPower = DEFAULT_JUMPPOWER
+    end)
+    if speedEnabled or speedWhileStealEnabled then manageSpeedConn() end
+    setupAntiRagdoll()
+    setupNoKnockback()
+    if spinEnabled then setSpin(true) end
+    applyGravity()
+    if unwalkEnabled then setUnwalk(true) end
+    if protectEnabled then cleanupProtectConstraints() setProtect(true) end
+    if autoGrabEnabled then setAutoGrab(true) end
+    if infJumpEnabled then setInfJump(true) end
+    task.wait(0.3)
+    if fovEnabled then
+        camera.FieldOfView = currentFOV
+    else
+        camera.FieldOfView = defaultFOV
+    end
+end)
+
+-- Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+-- GUI - ZENO DUELS
+-- Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+pcall(function() player.PlayerGui:FindFirstChild("DuelsStyleHub"):Destroy() end)
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "DuelsStyleHub"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+gui.Parent = player:WaitForChild("PlayerGui")
+
+-- Full-screen overlay that sits on top of everything and captures mouse during drag/slide
+-- It is normally invisible and PassThrough, only becomes active when needed
+local overlay = Instance.new("Frame")
+overlay.Size = UDim2.fromScale(1, 1)
+overlay.BackgroundTransparency = 1
+overlay.ZIndex = 9999
+overlay.Visible = false
+overlay.Parent = gui
+
+local overlayBtn = Instance.new("TextButton")
+overlayBtn.Size = UDim2.fromScale(1, 1)
+overlayBtn.BackgroundTransparency = 1
+overlayBtn.Text = ""
+overlayBtn.AutoButtonColor = false
+overlayBtn.ZIndex = 9999
+overlayBtn.Parent = overlay
+
+local main = Instance.new("Frame")
+main.Size = UDim2.fromOffset(420, 480)
+main.Position = UDim2.fromOffset(100, 100)
+main.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+main.BackgroundTransparency = 0.15
+main.BorderSizePixel = 0
+main.ZIndex = 1
+main.Parent = gui
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 14)
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(180, 30, 30)
+mainStroke.Transparency = 0.3
+mainStroke.Thickness = 1.5
+mainStroke.Parent = main
+
+-- State
+local isDragging = false
+local dragOffX, dragOffY = 0, 0
+local activeSlider = nil  -- {track, fill, valLabel, minv, maxv, callback}
+
+-- overlayBtn.MouseMoved x,y = coords relative to overlay top-left.
+-- Because overlay is fullscreen and IgnoreGuiInset=true, these equal screen coords.
+overlayBtn.MouseMoved:Connect(function(x, y)
+    if isDragging then
+        main.Position = UDim2.fromOffset(x - dragOffX, y - dragOffY)
+    end
+    if activeSlider then
+        local d = activeSlider
+        local ap = d.track.AbsolutePosition
+        local as = d.track.AbsoluteSize
+        local rel = math.clamp((x - ap.X) / as.X, 0, 1)
+        local value = math.floor(d.minv + (d.maxv - d.minv) * rel)
+        d.fill.Size = UDim2.new(rel, 0, 1, 0)
+        d.valLabel.Text = tostring(value)
+        d.callback(value)
+    end
+end)
+
+overlayBtn.MouseButton1Up:Connect(function()
+    isDragging = false
+    activeSlider = nil
+    overlay.Visible = false
+end)
+
+UIS.InputEnded:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.MouseButton1 then
+        isDragging = false
+        activeSlider = nil
+        overlay.Visible = false
+    end
+end)
+
+-- startDrag: elem is the button clicked, lx/ly are local coords inside it.
+-- We compute exactly where in the main frame the click landed.
+local function startDrag(elem, lx, ly)
+    local elemAP = elem.AbsolutePosition  -- screen pos of element
+    local mainAP = main.AbsolutePosition  -- screen pos of frame
+    -- dragOff = distance from frame top-left to click point
+    dragOffX = (elemAP.X + lx) - mainAP.X
+    dragOffY = (elemAP.Y + ly) - mainAP.Y
+    isDragging = true
+    overlay.Visible = true
+end
+
+-- Ã¢Â”Â€Ã¢Â”Â€ Title bar Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+local titleBar = Instance.new("TextButton")
+titleBar.Size = UDim2.new(1, 0, 0, 42)
+titleBar.BackgroundColor3 = Color3.fromRGB(15, 0, 0)
+titleBar.BackgroundTransparency = 0.3
+titleBar.Text = ""
+titleBar.AutoButtonColor = false
+titleBar.ZIndex = 5
+titleBar.Parent = main
+Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 14)
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -50, 1, 0)
+titleLabel.Position = UDim2.new(0, 12, 0, 0)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "ZENO DUELS"
+titleLabel.Font = Enum.Font.GothamBlack
+titleLabel.TextSize = 19
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.TextColor3 = Color3.fromRGB(220, 30, 30)
+titleLabel.ZIndex = 6
+titleLabel.Parent = titleBar
+
+titleBar.MouseButton1Down:Connect(function(lx,ly) startDrag(titleBar,lx,ly) end)
+
+-- Ã¢Â”Â€Ã¢Â”Â€ Edge drag strips Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+local function makeEdgeDrag(px, py, sw, ow, sh, oh)
+    local e = Instance.new("TextButton")
+    e.Position = UDim2.new(px, 0, py, 0)
+    e.Size = UDim2.new(sw, ow, sh, oh)
+    e.BackgroundTransparency = 1
+    e.Text = ""
+    e.AutoButtonColor = false
+    e.ZIndex = 5
+    e.Parent = main
+    e.MouseButton1Down:Connect(function(lx,ly) startDrag(e,lx,ly) end)
+end
+makeEdgeDrag(0, 0, 0, 12, 1, 0)    -- left
+makeEdgeDrag(1, 0, 0, -12, 1, 0)   -- right
+makeEdgeDrag(0, 1, 1, 0, 0, -12)   -- bottom
+
+-- Ã¢Â”Â€Ã¢Â”Â€ Close Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(26, 26)
+closeBtn.Position = UDim2.new(1, -32, 0, 8)
+closeBtn.BackgroundColor3 = Color3.fromRGB(200, 20, 20)
+closeBtn.Text = "X"
+closeBtn.Font = Enum.Font.GothamBlack
+closeBtn.TextSize = 12
+closeBtn.TextColor3 = Color3.new(1,1,1)
+closeBtn.AutoButtonColor = true
+closeBtn.ZIndex = 7
+closeBtn.Parent = main
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+closeBtn.MouseButton1Click:Connect(function() gui:Destroy() end)
+
+-- Ã¢Â”Â€Ã¢Â”Â€ Scroll columns Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+local left = Instance.new("ScrollingFrame")
+left.Size = UDim2.new(0.5, -14, 1, -88)
+left.Position = UDim2.new(0, 8, 0, 46)
+left.BackgroundTransparency = 1
+left.BorderSizePixel = 0
+left.ScrollBarThickness = 3
+left.CanvasSize = UDim2.new(0,0,0,0)
+left.ZIndex = 2
+left.Parent = main
+
+local right = Instance.new("ScrollingFrame")
+right.Size = UDim2.new(0.5, -14, 1, -88)
+right.Position = UDim2.new(0.5, 6, 0, 46)
+right.BackgroundTransparency = 1
+right.BorderSizePixel = 0
+right.ScrollBarThickness = 3
+right.CanvasSize = UDim2.new(0,0,0,0)
+right.ZIndex = 2
+right.Parent = main
+
+local function setupList(sf)
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 6)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = sf
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, 4)
+    pad.PaddingLeft = UDim.new(0, 3)
+    pad.PaddingRight = UDim.new(0, 3)
+    pad.PaddingBottom = UDim.new(0, 4)
+    pad.Parent = sf
+    layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+        sf.CanvasSize = UDim2.new(0, 0, 0, layout.AbsoluteContentSize.Y + 12)
+    end)
+end
+setupList(left)
+setupList(right)
+
+-- Ã¢Â”Â€Ã¢Â”Â€ Cards Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+local function makeCard(parent, h)
+    local c = Instance.new("Frame")
+    c.Size = UDim2.new(1, 0, 0, h)
+    c.BackgroundColor3 = Color3.fromRGB(10, 0, 0)
+    c.BackgroundTransparency = 0.2
+    c.BorderSizePixel = 0
+    c.ZIndex = 3
+    c.Parent = parent
+    Instance.new("UICorner", c).CornerRadius = UDim.new(0, 8)
+    local s = Instance.new("UIStroke")
+    s.Color = Color3.fromRGB(180, 30, 30)
+    s.Transparency = 0.5
+    s.Thickness = 1
+    s.Parent = c
+    return c
+end
+
+-- Ã¢Â”Â€Ã¢Â”Â€ Toggles Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+local waitingForRebind = nil
+local keyBtnReferences = {}
+local toggleUpdaters = {}
+
+local function makeToggle(parent, labelText, default, callback, placeholder, featureId)
+    local card = makeCard(parent, 34)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundTransparency = 1
+    lbl.Size = UDim2.new(1, -106, 1, 0)
+    lbl.Position = UDim2.new(0, 8, 0, 0)
+    lbl.Text = labelText
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 11
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextColor3 = Color3.fromRGB(220, 30, 30)
+    lbl.ZIndex = 4
+    lbl.Parent = card
+
+    local keyBtn = Instance.new("TextButton")
+    keyBtn.Size = UDim2.fromOffset(42, 20)
+    keyBtn.Position = UDim2.new(1, -98, 0.5, -10)
+    keyBtn.BackgroundColor3 = Color3.fromRGB(25, 0, 0)
+    keyBtn.BorderSizePixel = 0
+    keyBtn.Text = featureId and Config.Keybinds[featureId] or "-"
+    keyBtn.Font = Enum.Font.GothamBlack
+    keyBtn.TextSize = 10
+    keyBtn.TextColor3 = Color3.fromRGB(220, 80, 80)
+    keyBtn.ZIndex = 4
+    keyBtn.Parent = card
+    Instance.new("UICorner", keyBtn).CornerRadius = UDim.new(0, 5)
+    keyBtn.MouseButton1Click:Connect(function()
+        if not featureId then return end
+        waitingForRebind = featureId
+        keyBtn.Text = "..."
+        keyBtn.TextColor3 = Color3.fromRGB(255, 100, 100)
+    end)
+
+    local pill = Instance.new("TextButton")
+    pill.Size = UDim2.fromOffset(40, 20)
+    pill.Position = UDim2.new(1, -46, 0.5, -10)
+    pill.Text = ""
+    pill.BorderSizePixel = 0
+    pill.AutoButtonColor = false
+    pill.ZIndex = 4
+    pill.Parent = card
+    Instance.new("UICorner", pill).CornerRadius = UDim.new(1, 0)
+
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.fromOffset(14, 14)
+    dot.BorderSizePixel = 0
+    dot.ZIndex = 5
+    dot.Parent = pill
+    Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+
+    local on = default
+    local function render()
+        if on then
+            pill.BackgroundColor3 = Color3.fromRGB(200, 30, 30)
+            dot.BackgroundColor3 = Color3.fromRGB(255, 210, 210)
+            dot.Position = UDim2.new(1, -17, 0.5, -7)
+        else
+            pill.BackgroundColor3 = Color3.fromRGB(35, 10, 10)
+            dot.BackgroundColor3 = Color3.fromRGB(110, 50, 50)
+            dot.Position = UDim2.new(0, 3, 0.5, -7)
+        end
+    end
+    render()
+
+    pill.MouseButton1Click:Connect(function()
+        if placeholder then return end
+        on = not on
+        render()
+        callback(on)
+    end)
+
+    return card, keyBtn, function(state) on = state; render() end
+end
+
+-- Ã¢Â”Â€Ã¢Â”Â€ Sliders Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+local function makeSlider(parent, titleText, minv, maxv, default, callback)
+    local card = makeCard(parent, 50)
+
+    local titleLbl = Instance.new("TextLabel")
+    titleLbl.BackgroundTransparency = 1
+    titleLbl.Size = UDim2.new(1, -48, 0, 20)
+    titleLbl.Position = UDim2.new(0, 8, 0, 2)
+    titleLbl.Text = titleText
+    titleLbl.Font = Enum.Font.GothamBold
+    titleLbl.TextSize = 11
+    titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+    titleLbl.TextColor3 = Color3.fromRGB(220, 30, 30)
+    titleLbl.ZIndex = 4
+    titleLbl.Parent = card
+
+    local valLabel = Instance.new("TextLabel")
+    valLabel.BackgroundTransparency = 1
+    valLabel.Size = UDim2.fromOffset(36, 20)
+    valLabel.Position = UDim2.new(1, -40, 0, 2)
+    valLabel.Text = tostring(default)
+    valLabel.Font = Enum.Font.GothamBold
+    valLabel.TextSize = 11
+    valLabel.TextColor3 = Color3.fromRGB(255, 80, 80)
+    valLabel.ZIndex = 4
+    valLabel.Parent = card
+
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(1, -16, 0, 8)
+    track.Position = UDim2.new(0, 8, 0, 32)
+    track.BackgroundColor3 = Color3.fromRGB(35, 10, 10)
+    track.BorderSizePixel = 0
+    track.ZIndex = 4
+    track.Parent = card
+    Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new(math.clamp((default-minv)/(maxv-minv),0,1), 0, 1, 0)
+    fill.BackgroundColor3 = Color3.fromRGB(200, 30, 30)
+    fill.BorderSizePixel = 0
+    fill.ZIndex = 5
+    fill.Parent = track
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+    -- Clickable hit area over the track
+    local hitBtn = Instance.new("TextButton")
+    hitBtn.Size = UDim2.new(1, 0, 0, 24)
+    hitBtn.Position = UDim2.new(0, 0, 0.5, -12)
+    hitBtn.BackgroundTransparency = 1
+    hitBtn.Text = ""
+    hitBtn.ZIndex = 6
+    hitBtn.Parent = track
+
+    hitBtn.MouseButton1Down:Connect(function(lx, ly)
+        -- Snap immediately to clicked position
+        local ap = track.AbsolutePosition
+        local as = track.AbsoluteSize
+        local absX = hitBtn.AbsolutePosition.X + lx
+        local rel = math.clamp((absX - ap.X) / as.X, 0, 1)
+        local value = math.floor(minv + (maxv - minv) * rel)
+        fill.Size = UDim2.new(rel, 0, 1, 0)
+        valLabel.Text = tostring(value)
+        callback(value)
+        -- Activate slider drag via overlay
+        activeSlider = {track=track, fill=fill, valLabel=valLabel, minv=minv, maxv=maxv, callback=callback}
+        overlay.Visible = true
+    end)
+
+    callback(default)
+    return card
+end
+
+-- Ã¢Â”Â€Ã¢Â”Â€ Save button Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+local saveBtn = Instance.new("TextButton")
+saveBtn.Size = UDim2.new(1, -16, 0, 28)
+saveBtn.Position = UDim2.new(0, 8, 1, -34)
+saveBtn.BackgroundColor3 = Color3.fromRGB(170, 20, 20)
+saveBtn.BorderSizePixel = 0
+saveBtn.Text = "SAVE CONFIG"
+saveBtn.Font = Enum.Font.GothamBlack
+saveBtn.TextSize = 12
+saveBtn.TextColor3 = Color3.new(1,1,1)
+saveBtn.ZIndex = 4
+saveBtn.Parent = main
+Instance.new("UICorner", saveBtn).CornerRadius = UDim.new(0, 8)
+saveBtn.MouseButton1Click:Connect(function() SaveConfig() end)
+
+-- Ã¢Â”Â€Ã¢Â”Â€ Keybinds Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+UIS.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if UIS:GetFocusedTextBox() then return end
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    local pressed = input.KeyCode.Name
+    if not pressed then return end
+
+    if waitingForRebind then
+        Config.Keybinds[waitingForRebind] = pressed
+        if keyBtnReferences[waitingForRebind] then
+            keyBtnReferences[waitingForRebind].Text = pressed
+            keyBtnReferences[waitingForRebind].TextColor3 = Color3.fromRGB(220, 80, 80)
+        end
+        SaveConfig()
+        waitingForRebind = nil
+        return
+    end
+
+    for featureId, keyName in pairs(Config.Keybinds) do
+        if keyName and keyName:upper() == pressed:upper() then
+            toggleFeatureById(featureId)
+            task.defer(function()
+                if toggleUpdaters[featureId] then
+                    if featureId == "SpeedBoost" then toggleUpdaters[featureId](speedEnabled)
+                    elseif featureId == "SpeedWhileSteal" then toggleUpdaters[featureId](speedWhileStealEnabled)
+                    elseif featureId == "SpinBot" then toggleUpdaters[featureId](spinEnabled)
+                    elseif featureId == "GravityControl" then toggleUpdaters[featureId](gravityEnabled)
+                    elseif featureId == "Unwalk" then toggleUpdaters[featureId](unwalkEnabled)
+                    elseif featureId == "Optimizer" then toggleUpdaters[featureId](Config.Optimizer)
+                    elseif featureId == "Protect" then toggleUpdaters[featureId](protectEnabled)
+                    elseif featureId == "AutoGrab" then toggleUpdaters[featureId](autoGrabEnabled)
+                    elseif featureId == "InfiniteJump" then toggleUpdaters[featureId](infJumpEnabled)
+                    end
+                end
+            end)
+            break
+        end
+    end
+end)
+
+-- Ã¢Â”Â€Ã¢Â”Â€ Left column Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+local _, kb1, upd1 = makeToggle(left, "SPEED BOOST", speedEnabled, function(on) setSpeed(on) end, false, "SpeedBoost")
+keyBtnReferences.SpeedBoost = kb1; toggleUpdaters.SpeedBoost = upd1
+makeSlider(left, "BOOST SPEED", 10, 120, currentSpeed, function(v) currentSpeed=v; Config.BoostSpeed=v end)
+
+local _, kb2, upd2 = makeToggle(left, "SPIN BOT", spinEnabled, function(on) setSpin(on) end, false, "SpinBot")
+keyBtnReferences.SpinBot = kb2; toggleUpdaters.SpinBot = upd2
+makeSlider(left, "SPIN SPEED", 0, 200, spinSpeed, function(v) spinSpeed=v; Config.SpinSpeed=v end)
+
+local _, kb3, upd3 = makeToggle(left, "PROTECT MODE", protectEnabled, function(on) setProtect(on) end, false, "Protect")
+keyBtnReferences.Protect = kb3; toggleUpdaters.Protect = upd3
+
+local _, kb4, upd4 = makeToggle(left, "AUTO GRAB", autoGrabEnabled, function(on) setAutoGrab(on) end, false, "AutoGrab")
+keyBtnReferences.AutoGrab = kb4; toggleUpdaters.AutoGrab = upd4
+
+makeToggle(left, "FOV TOGGLE", fovEnabled, function(on) setFOV(on) end, false)
+makeSlider(left, "FOV VALUE", 70, 120, currentFOV, function(v) currentFOV=v; if fovEnabled then camera.FieldOfView=v end end)
+
+-- Ã¢Â”Â€Ã¢Â”Â€ Right column Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+local _, kb6, upd6 = makeToggle(right, "GRAVITY CONTROL", gravityEnabled, function(on)
+    gravityEnabled=on; Config.GravityControl=on; applyGravity()
+end, false, "GravityControl")
+keyBtnReferences.GravityControl = kb6; toggleUpdaters.GravityControl = upd6
+makeSlider(right, "GRAVITY", 10, 196, math.floor(gravityValue), function(v) gravityValue=v; Config.Gravity=v; applyGravity() end)
+makeSlider(right, "HOP POWER", 0, 200, math.floor(hopPowerValue), function(v) hopPowerValue=v; Config.HopPower=v; applyGravity() end)
+
+local _, kb7, upd7 = makeToggle(right, "SPEED WHILE STEAL", speedWhileStealEnabled, function(on) setSpeedWhileSteal(on) end, false, "SpeedWhileSteal")
+keyBtnReferences.SpeedWhileSteal = kb7; toggleUpdaters.SpeedWhileSteal = upd7
+makeSlider(right, "STEAL SPEED", 10, 120, speedWhileStealValue, function(v) speedWhileStealValue=v; Config.SpeedWhileStealValue=v end)
+
+local _, kb8, upd8 = makeToggle(right, "UNWALK", unwalkEnabled, function(on) setUnwalk(on) end, false, "Unwalk")
+keyBtnReferences.Unwalk = kb8; toggleUpdaters.Unwalk = upd8
+
+local _, kb9, upd9 = makeToggle(right, "OPTIMIZER + X-RAY", Config.Optimizer, function(on) setOptimizer(on) end, false, "Optimizer")
+keyBtnReferences.Optimizer = kb9; toggleUpdaters.Optimizer = upd9
+
+local _, kb10, upd10 = makeToggle(right, "INFINITE JUMP", infJumpEnabled, function(on) setInfJump(on) end, false, "InfiniteJump")
+keyBtnReferences.InfiniteJump = kb10; toggleUpdaters.InfiniteJump = upd10
+
+-- Ã¢Â”Â€Ã¢Â”Â€ Startup Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€Ã¢Â”Â€
+task.defer(function()
+    applyGravity()
+    if speedEnabled or speedWhileStealEnabled then manageSpeedConn() end
+    setupAntiRagdoll()
+    setupNoKnockback()
+    if spinEnabled then setSpin(true) end
+    if unwalkEnabled then setUnwalk(true) end
+    if Config.Optimizer then setOptimizer(true) end
+    if protectEnabled then setProtect(true) end
+    if autoGrabEnabled then setAutoGrab(true) end
+    if infJumpEnabled then setInfJump(true) end
+    if fovEnabled then camera.FieldOfView = currentFOV end
+end)
+
+print("ZENO DUELS loaded")
